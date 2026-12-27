@@ -56,7 +56,7 @@
       <div class="eyebrow">A FROSTFALL TEMPLE QUEST</div>
       <h1>GOOBY<br>KEEPER</h1>
       <p>The walrus monks have guarded the purple orbs for ages. Cleanse all three with your scrubber, awaken the Gooby Reward Beam, and collect your well-earned goobys.</p>
-      <p><b>Desktop:</b> WASD to move, mouse to look, hold left-click while aiming at an orb to scrub.<br><b>VR:</b> Enter VR, point a controller at an orb and hold the trigger. Use the left stick to move.</p>
+      <p><b>Desktop:</b> WASD to move, mouse to look, hold left-click while aiming at an orb to scrub.<br><b>VR:</b> Gorilla Tag-style arm locomotion. Push your hands against the floor or walls to move. No thumbstick movement.</p>
       <button id="startBtn">ENTER THE TEMPLE</button>
       <div id="vr-slot"></div>
       <p id="loadingNote">VR requires a WebXR-compatible browser and a secure connection (HTTPS or localhost). Desktop play works in a normal browser.</p>
@@ -72,7 +72,7 @@
   <div id="crosshair"></div>
   <div id="centerPrompt">HOLD TO CLEANSE THE ORB</div>
   <div id="toast">ORB CLEansed +10 GOOBYS</div>
-  <div id="help"><b>WASD</b> move · <b>Mouse</b> look · <b>Hold click</b> to scrub · <b>Esc</b> release mouse<br>In VR: point + hold trigger · left stick moves</div>
+  <div id="help"><b>WASD</b> move · <b>Mouse</b> look · <b>Hold click</b> to scrub · <b>Esc</b> release mouse<br>In VR: push off the floor/walls with your hands to move · trigger scrubs</div>
 </div>
 <div id="finish"><div id="finishCard"><h2>THE TEMPLE IS RESTORED!</h2><p>All three orbs shine cleanly. The Gooby beam has blessed you with <b>30 Goobys</b>. The walrus monks approve.</p><button id="againBtn">PLAY AGAIN</button></div></div>
 <script type="importmap">
@@ -92,8 +92,13 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x9db9cb);
 scene.fog = new THREE.FogExp2(0x9db9cb, 0.017);
 const camera = new THREE.PerspectiveCamera(76, innerWidth/innerHeight, 0.08, 150);
-camera.position.set(0,1.65,12.5);
+camera.position.set(0,1.65,0);
 camera.rotation.order = 'YXZ';
+// Player rig carries the headset and both tracked hands through the virtual world.
+const playerRig = new THREE.Group();
+playerRig.position.set(0,0,12.5);
+scene.add(playerRig);
+playerRig.add(camera);
 const renderer = new THREE.WebGLRenderer({antialias:true, powerPreference:'high-performance'});
 renderer.setPixelRatio(Math.min(devicePixelRatio,2));
 renderer.setSize(innerWidth,innerHeight);
@@ -280,12 +285,61 @@ const keys={};
 const raycaster=new THREE.Raycaster(); raycaster.far=30;
 const orbMeshes=orbData.map(o=>o.sphere);
 const controllerStates=[];
+const handMaterials=[mat(0xd7b9ff,.48,0),mat(0xa9e6f4,.48,0)];
 for(let i=0;i<2;i++){
- const controller=renderer.xr.getController(i);scene.add(controller);
- const line=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0),new THREE.Vector3(0,0,-8)]),new THREE.LineBasicMaterial({color:0xc8f3ff,transparent:true,opacity:.65}));controller.add(line);
- controller.userData.held=false; controller.addEventListener('selectstart',()=>controller.userData.held=true); controller.addEventListener('selectend',()=>controller.userData.held=false);
+ const controller=renderer.xr.getController(i);playerRig.add(controller);
+ const line=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0),new THREE.Vector3(0,0,-8)]),new THREE.LineBasicMaterial({color:0xc8f3ff,transparent:true,opacity:.45}));controller.add(line);
+ // Visible tracked mitts double as the Gorilla Tag-style contact hands.
+ const palm=new THREE.Mesh(new THREE.SphereGeometry(.115,18,14),handMaterials[i]);
+ palm.scale.set(1,.78,1.2);palm.castShadow=true;controller.add(palm);
+ const cuff=new THREE.Mesh(new THREE.TorusGeometry(.105,.025,8,18),cloth);
+ cuff.position.set(0,-.045,.045);controller.add(cuff);
+ controller.userData.held=false;controller.userData.tracked=false;controller.userData.handIndex=i;
+ controller.addEventListener('connected',e=>{controller.userData.tracked=true;controller.userData.inputSource=e.data;});
+ controller.addEventListener('disconnected',()=>{controller.userData.tracked=false;controller.userData.inputSource=null;});
+ controller.addEventListener('selectstart',()=>controller.userData.held=true);controller.addEventListener('selectend',()=>controller.userData.held=false);
  controllerStates.push(controller);
- const grip=renderer.xr.getControllerGrip(i);scene.add(grip);
+ const grip=renderer.xr.getControllerGrip(i);playerRig.add(grip);
+}
+// Cache approximate solid bounds for the static temple geometry. The moving
+// orbs, floating Goobys, reward beam, and tracked hands are deliberately excluded.
+const excludedCollisionObjects=new Set();
+for(const root of [...orbData.map(o=>o.group),...goobyItems.map(item=>item.mesh),beam,beamCore,...controllerStates]){
+ if(root)root.traverse(object=>excludedCollisionObjects.add(object));
+}
+scene.updateMatrixWorld(true);
+const templeCollisionBoxes=[];
+scene.traverse(object=>{
+ if(object.isMesh&&!excludedCollisionObjects.has(object)){
+   const box=new THREE.Box3().setFromObject(object);
+   if(Number.isFinite(box.min.x)&&box.getSize(new THREE.Vector3()).length()>.05){
+     templeCollisionBoxes.push({box,expanded:box.clone().expandByScalar(.16)});
+   }
+ }
+});
+function handContactNormal(position,movement){
+ let best=null,bestDistance=Infinity;
+ for(const collider of templeCollisionBoxes){
+   if(!collider.expanded.containsPoint(position))continue;
+   const closest=position.clone().clamp(collider.box.min,collider.box.max);
+   const normal=position.clone().sub(closest);
+   let distance=normal.length();
+   if(distance<1e-5){
+     const distances=[
+       {d:Math.abs(position.x-collider.box.min.x),n:new THREE.Vector3(-1,0,0)},
+       {d:Math.abs(collider.box.max.x-position.x),n:new THREE.Vector3(1,0,0)},
+       {d:Math.abs(position.y-collider.box.min.y),n:new THREE.Vector3(0,-1,0)},
+       {d:Math.abs(collider.box.max.y-position.y),n:new THREE.Vector3(0,1,0)},
+       {d:Math.abs(position.z-collider.box.min.z),n:new THREE.Vector3(0,0,-1)},
+       {d:Math.abs(collider.box.max.z-position.z),n:new THREE.Vector3(0,0,1)}
+     ].sort((a,b)=>a.d-b.d);
+     normal.copy(distances[0].n);distance=0;
+   }else normal.divideScalar(distance);
+   // Ignore a surface when the hand is moving cleanly away from it.
+   if(movement.dot(normal)>.025)continue;
+   if(distance<bestDistance){bestDistance=distance;best=normal.clone();}
+ }
+ return best;
 }
 function setHUD(){
  $('orbCount').textContent=`${orbData.filter(o=>o.clean).length} / 3`;
@@ -326,25 +380,100 @@ $('againBtn').addEventListener('click',()=>location.reload());
 
 const vrButton=VRButton.createButton(renderer,{optionalFeatures:['local-floor','bounded-floor','hand-tracking','dom-overlay'],domOverlay:{root:document.body}});
 $('vr-slot').appendChild(vrButton);
-renderer.xr.addEventListener('sessionstart',()=>{started=true;$('startScreen').classList.add('hidden');camera.position.y=0;mouseHeld=false;});
-renderer.xr.addEventListener('sessionend',()=>{camera.position.y=1.65;});
+renderer.xr.addEventListener('sessionstart',()=>{started=true;$('startScreen').classList.add('hidden');camera.position.set(0,0,0);mouseHeld=false;lastHandPositions=[null,null];gorillaVelocity.set(0,0,0);verticalVelocity=0;});
+renderer.xr.addEventListener('sessionend',()=>{camera.position.set(0,1.65,0);lastHandPositions=[null,null];gorillaVelocity.set(0,0,0);verticalVelocity=0;});
 
+// Gorilla Tag-style VR locomotion: a hand only moves the player when it is
+// planted against the floor or an arena boundary. The player is moved opposite
+// the tracked hand motion, as though the hand were pushing against the world.
+const lastHandPositions=[null,null];
+const gorillaVelocity=new THREE.Vector3();
+let verticalVelocity=0;
+const handWorldScratch=new THREE.Vector3();
+const FLOOR_Y=0.02;
+const HAND_RADIUS=0.16;
 function updateLocomotion(dt){
  if(!started)return;
- const speed=5.2*dt;
  if(renderer.xr.isPresenting){
-   const session=renderer.xr.getSession();
-   if(session){for(const src of session.inputSources){if(!src.gamepad)continue;const axes=src.gamepad.axes;if(axes.length>=4){const sx=axes[2]||0,sy=axes[3]||0;if(Math.abs(sx)+Math.abs(sy)>.18){const forward=new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion);forward.y=0;forward.normalize();const right=new THREE.Vector3().crossVectors(forward,new THREE.Vector3(0,1,0)).normalize();camera.position.addScaledVector(forward,-sy*speed);camera.position.addScaledVector(right,sx*speed);}}}}
+   const corrections=[];
+   let floorTouchCount=0;
+   for(let i=0;i<controllerStates.length;i++){
+     const hand=controllerStates[i];
+     if(!hand.userData.tracked)continue;
+     hand.getWorldPosition(handWorldScratch);
+     const current=handWorldScratch.clone();
+     const previous=lastHandPositions[i];
+     if(!previous){lastHandPositions[i]=current;continue;}
+     const correction=new THREE.Vector3();
+     let touching=false;
+     const handMotion=current.clone().sub(previous);
+     const surfaceNormal=handContactNormal(current,handMotion);
+     // Any nearby solid temple surface can be used as a push-off point.
+     if(surfaceNormal){
+       correction.add(previous.clone().sub(current));
+       touching=true;
+       if(surfaceNormal.y>.55)floorTouchCount++;
+     }
+     // Invisible arena boundaries also behave like pushable walls.
+     const minX=-17.7,maxX=17.7,minZ=-18.7,maxZ=16.7;
+     if(current.y>.05 && current.y<8.5){
+       if(current.x<minX+.16){correction.x+=previous.x-current.x;touching=true;}
+       else if(current.x>maxX-.16){correction.x+=previous.x-current.x;touching=true;}
+       if(current.z<minZ+.16){correction.z+=previous.z-current.z;touching=true;}
+       else if(current.z>maxZ-.16){correction.z+=previous.z-current.z;touching=true;}
+     }
+     if(touching)corrections.push(correction);
+   }
+
+   if(corrections.length){
+     const push=new THREE.Vector3();
+     for(const c of corrections)push.add(c);
+     push.multiplyScalar(1/corrections.length);
+     // Prevent tracking glitches from teleporting the player.
+     push.clampLength(0,Math.min(.42,8*dt));
+     playerRig.position.add(push);
+     if(dt>0){gorillaVelocity.copy(push).divideScalar(dt).multiplyScalar(.72);gorillaVelocity.y=0;}
+   }else{
+     // A little carry-through gives arm swings momentum, then friction slows it.
+     playerRig.position.addScaledVector(gorillaVelocity,dt);
+     gorillaVelocity.multiplyScalar(Math.exp(-2.7*dt));
+   }
+   // A downward hand push can launch the player; gravity brings them back down.
+   if(floorTouchCount){
+     const upwardPush=corrections.reduce((sum,c)=>sum+c.y,0)/Math.max(1,corrections.length);
+     if(upwardPush>.025 && dt>0)verticalVelocity=Math.max(verticalVelocity,upwardPush/dt*.24);
+     else if(upwardPush<=.025)verticalVelocity=0;
+   }else verticalVelocity-=9.8*dt;
+   playerRig.position.y+=verticalVelocity*dt;
+   if(playerRig.position.y<0){playerRig.position.y=0;verticalVelocity=0;}
+
+   // Keep the virtual body inside the temple grounds.
+   const oldX=playerRig.position.x,oldZ=playerRig.position.z;
+   playerRig.position.x=THREE.MathUtils.clamp(playerRig.position.x,-17.5,17.5);
+   playerRig.position.z=THREE.MathUtils.clamp(playerRig.position.z,-18.5,16.5);
+   if(oldX!==playerRig.position.x)gorillaVelocity.x=0;
+   if(oldZ!==playerRig.position.z)gorillaVelocity.z=0;
+
+   // Re-sample after moving the rig so planted hands stay anchored to the surface.
+   for(let i=0;i<controllerStates.length;i++){
+     const hand=controllerStates[i];
+     if(hand.userData.tracked){hand.getWorldPosition(handWorldScratch);lastHandPositions[i]=handWorldScratch.clone();}
+     else lastHandPositions[i]=null;
+   }
  }else{
+   // Desktop fallback only; VR never reads or applies thumbstick axes.
+   const speed=5.2*dt;
    const forward=new THREE.Vector3(0,0,-1).applyAxisAngle(new THREE.Vector3(0,1,0),yaw);
    const right=new THREE.Vector3(1,0,0).applyAxisAngle(new THREE.Vector3(0,1,0),yaw);
-   if(keys.KeyW||keys.ArrowUp)camera.position.addScaledVector(forward,speed);
-   if(keys.KeyS||keys.ArrowDown)camera.position.addScaledVector(forward,-speed);
-   if(keys.KeyA||keys.ArrowLeft)camera.position.addScaledVector(right,-speed);
-   if(keys.KeyD||keys.ArrowRight)camera.position.addScaledVector(right,speed);
-   camera.position.x=THREE.MathUtils.clamp(camera.position.x,-18,18);camera.position.z=THREE.MathUtils.clamp(camera.position.z,-19,17);
+   if(keys.KeyW||keys.ArrowUp)playerRig.position.addScaledVector(forward,speed);
+   if(keys.KeyS||keys.ArrowDown)playerRig.position.addScaledVector(forward,-speed);
+   if(keys.KeyA||keys.ArrowLeft)playerRig.position.addScaledVector(right,-speed);
+   if(keys.KeyD||keys.ArrowRight)playerRig.position.addScaledVector(right,speed);
+   playerRig.position.x=THREE.MathUtils.clamp(playerRig.position.x,-18,18);
+   playerRig.position.z=THREE.MathUtils.clamp(playerRig.position.z,-19,17);
  }
 }
+
 function animate(now){
  const dt=Math.min(.05,(now-lastTime)/1000);lastTime=now;const t=now*.001;
  updateLocomotion(dt);
